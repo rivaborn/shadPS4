@@ -5,6 +5,8 @@ purpose: inspect the emulator while it runs a game (status, modules, threads, me
          and compare it with the recompiled game (psrecomp's tools/control.py)
 usage:   python -I re_api/re_api.py [--port 7790] [--wait S] <command> [<command> ...]
          e.g. re_api.py status modules "hle top 20" "screenshot C:/tmp/a.bmp" "pad cross tap 150"
+         (each argument is one command line: a command with arguments must be ONE quoted argument; unquoted,
+         `screenshot` and the path go as two commands and both are refused)
          (the emulator runs with SHADPS4_RE_API_PORT=7790; SHADPS4_RE_HLE=1 for the hle commands)
 used:    2026-12-02, first RE API run on Bloodborne
 status:  active

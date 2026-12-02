@@ -361,7 +361,15 @@ std::string Screenshot(const std::string& path) {
     HBITMAP bmp = CreateCompatibleBitmap(wdc, w, h);
     HGDIOBJ old = SelectObject(mdc, bmp);
     // (PW_CLIENTONLY | PW_RENDERFULLCONTENT: the flip-model Vulkan surface too)
-    if (!PrintWindow(hwnd, mdc, 1 | 2)) BitBlt(mdc, 0, 0, w, h, wdc, 0, 0, SRCCOPY);
+    // No BitBlt fallback: a copy from the window's DC takes whatever covers it on the screen, so another program's
+    // (private) windows could be captured (psrecomp PS4-36). Without PrintWindow there is no shot.
+    if (!PrintWindow(hwnd, mdc, 1 | 2)) {
+        SelectObject(mdc, old);
+        DeleteObject(bmp);
+        DeleteDC(mdc);
+        ReleaseDC(hwnd, wdc);
+        return "PrintWindow failed";
+    }
     BITMAPINFOHEADER bi{sizeof bi, w, -h, 1, 24, BI_RGB};
     const int stride = (w * 3 + 3) & ~3;
     std::vector<u8> px(static_cast<size_t>(stride) * h);
