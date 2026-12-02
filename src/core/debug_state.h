@@ -193,6 +193,12 @@ public:
         return is_guest_threads_paused;
     }
 
+    // (re-api fork: the RE API lists the guest threads)
+    std::vector<ThreadID> GuestThreadsCopy() {
+        std::lock_guard lock{guest_threads_mutex};
+        return guest_threads;
+    }
+
     void IncFlipFrameNum() {
         // Low weight on the newest frame, so the average settles instead of jumping around.
         static constexpr float smoothing = 0.05f;

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "core/re_api/re_api.h"
 #include "common/debug.h"
 #include "common/elf_info.h"
 #include "common/io_file.h"
@@ -841,6 +842,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
 }
 
 void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame) {
+    Core::ReApi::OnPresent(); // (re-api fork: [fps] / [mem] lines, frame times)
     // Free the frame for reuse
     const auto free_frame = [&] {
         if (!is_reusing_frame) {

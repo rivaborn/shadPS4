@@ -1036,6 +1036,8 @@ set(CORE src/core/aerolib/stubs.cpp
          src/core/memory/vm_map.h
          src/core/memory/vm_object.h
          src/core/debug_state.cpp
+         src/core/re_api/re_api.cpp
+         src/core/re_api/re_api.h
          src/core/debug_state.h
          src/core/debugger.cpp
          src/core/debugger.h
@@ -1562,4 +1564,10 @@ install(TARGETS shadps4 BUNDLE DESTINATION .)
 else()
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+# (re-api fork) compiler-rt's __udivti3 for a clang-cl without its builtins (MSYS2's: re_api/build.ps1)
+option(RE_API_RT_SHIM "Compile src/core/re_api/rt_shim.c" OFF)
+if (RE_API_RT_SHIM)
+    target_sources(shadps4 PRIVATE src/core/re_api/rt_shim.c)
 endif()

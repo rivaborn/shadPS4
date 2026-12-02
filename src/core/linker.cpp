@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "core/re_api/re_api.h"
 #include "common/alignment.h"
 #include "common/arch.h"
 #include "common/assert.h"
@@ -420,6 +421,11 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
     if (record) {
         *return_info = *record;
         Core::Devtools::Widget::ModuleList::AddModule(sr.library);
+        if (sym_type == Loader::SymbolType::Function) { // (re-api fork: SHADPS4_RE_HLE call recording)
+            const auto aero = AeroLib::FindByNid(sr.name.c_str());
+            return_info->virtual_address = Core::ReApi::WrapHle(
+                return_info->virtual_address, sr.library, sr.name, aero ? aero->name : "");
+        }
         return true;
     }
 
