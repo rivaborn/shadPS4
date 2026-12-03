@@ -17,6 +17,10 @@
 //                                          l1 r1 l2 r2 l3 r3 options touchpad)
 //   mem                                    commit, working set, peak commit (MB)
 // Listens on 127.0.0.1 only; one client at a time; a first line that looks like HTTP is refused.
+// SHADPS4_RE_WATCH_FN=<eboot offset hex>[,...] (up to 4; SHADPS4_RE_WATCH_FROM=<s> after the window, default 0): an
+// execute breakpoint (debug registers, every thread, re-armed every 2 s) on those game functions; each new (call site,
+// esi) pair at entry is logged as "[watch-fn] eboot+<fn> called from eboot+<site> with esi <n> (rdi <x>)" and the
+// counts every 10 s: psrecomp's LARECOMP_WATCH_FN, for comparing who asks a game function what (PS4-45).
 
 #include "core/re_api/re_api.h"
 
@@ -49,6 +53,7 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <psapi.h>
+#include <tlhelp32.h>
 #endif
 
 using json = nlohmann::json;
@@ -589,6 +594,126 @@ void StartServer() {
 void StartServer() {}
 #endif
 
+#ifdef _WIN32
+// ---- execute watchpoints (SHADPS4_RE_WATCH_FN)
+struct WatchFn {
+    u64 addr, off;
+};
+WatchFn g_wf[4];
+int g_nwf;
+u64 g_eboot_base, g_eboot_end;
+struct WfCall {
+    u64 fn, site, esi;
+    std::atomic<long> n;
+};
+WfCall g_wf_calls[1024];
+std::atomic<int> g_wf_ncalls;
+SRWLOCK g_wf_lock = SRWLOCK_INIT;
+
+LONG WINAPI WatchFnHandler(EXCEPTION_POINTERS* ep) {
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+    CONTEXT* cx = ep->ContextRecord;
+    const DWORD64 dr6 = cx->Dr6;
+    if (!(dr6 & 0xF)) return EXCEPTION_CONTINUE_SEARCH;
+    for (int k = 0; k < g_nwf; k++) {
+        if (!(dr6 & (1u << k))) continue;
+        const u64 ret = *reinterpret_cast<const u64*>(cx->Rsp);
+        const u64 site = ret >= g_eboot_base && ret < g_eboot_end ? ret - g_eboot_base : ret;
+        const u64 esi = static_cast<u32>(cx->Rsi);
+        const int n = g_wf_ncalls.load();
+        int i = 0;
+        for (; i < n; i++)
+            if (g_wf_calls[i].fn == g_wf[k].off && g_wf_calls[i].site == site && g_wf_calls[i].esi == esi) break;
+        if (i < n) g_wf_calls[i].n++;
+        else {
+            AcquireSRWLockExclusive(&g_wf_lock);
+            const int m = g_wf_ncalls.load();
+            if (m < 1024) {
+                g_wf_calls[m].fn = g_wf[k].off, g_wf_calls[m].site = site, g_wf_calls[m].esi = esi;
+                g_wf_calls[m].n = 1;
+                g_wf_ncalls.store(m + 1);
+                std::fprintf(stderr, "[watch-fn] eboot+%llx called from %s%llx with esi %llu (rdi %llx)\n",
+                             (unsigned long long)g_wf[k].off, site == ret ? "" : "eboot+", (unsigned long long)site,
+                             (unsigned long long)esi, (unsigned long long)cx->Rdi);
+                std::fflush(stderr);
+            }
+            ReleaseSRWLockExclusive(&g_wf_lock);
+        }
+    }
+    cx->Dr6 = 0;
+    cx->EFlags |= 0x10000; // (RF: run the instruction without trapping again)
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void WatchFnArmAll() {
+    const DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof te;
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != pid || te.th32ThreadID == self) continue;
+        HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE,
+                               te.th32ThreadID);
+        if (!th) continue;
+        if (SuspendThread(th) != static_cast<DWORD>(-1)) {
+            CONTEXT cx{};
+            cx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            if (GetThreadContext(th, &cx)) {
+                DWORD64* dr[4] = {&cx.Dr0, &cx.Dr1, &cx.Dr2, &cx.Dr3};
+                for (int k = 0; k < g_nwf; k++) {
+                    *dr[k] = g_wf[k].addr;
+                    cx.Dr7 &= ~((3ull << (2 * k)) | (0xFull << (16 + 4 * k)));
+                    cx.Dr7 |= 1ull << (2 * k); // (execute, length 1: both fields 00)
+                }
+                SetThreadContext(th, &cx);
+            }
+            ResumeThread(th);
+        }
+        CloseHandle(th);
+    }
+    CloseHandle(snap);
+}
+
+void WatchFnStart() {
+    const char* e = std::getenv("SHADPS4_RE_WATCH_FN");
+    if (!e || !*e) return;
+    std::thread([list = std::string(e)] {
+        const double from = EnvSeconds("SHADPS4_RE_WATCH_FROM", 0);
+        if (from > 0) std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<long long>(from * 1000)));
+        auto* m = Common::Singleton<Core::Linker>::Instance()->GetModule(0);
+        if (!m) return;
+        g_eboot_base = m->GetBaseAddress(), g_eboot_end = g_eboot_base + m->aligned_base_size;
+        const char* f = list.c_str();
+        while (*f && g_nwf < 4) {
+            char* end;
+            const u64 off = std::strtoull(f, &end, 16);
+            if (end == f) break;
+            g_wf[g_nwf++] = {g_eboot_base + off, off};
+            f = *end == ',' ? end + 1 : end;
+        }
+        AddVectoredExceptionHandler(1, WatchFnHandler);
+        WatchFnArmAll();
+        std::fprintf(stderr, "[watch-fn] armed %d execute watchpoint(s), eboot at %llx\n", g_nwf,
+                     (unsigned long long)g_eboot_base);
+        std::fflush(stderr);
+        for (unsigned tick = 1;; tick++) {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            WatchFnArmAll();
+            if (tick % 5) continue;
+            const int n = g_wf_ncalls.load();
+            for (int i = 0; i < n; i++)
+                std::fprintf(stderr, "[watch-fn] eboot+%llx from %llx esi %llu: %ld calls\n",
+                             (unsigned long long)g_wf_calls[i].fn, (unsigned long long)g_wf_calls[i].site,
+                             (unsigned long long)g_wf_calls[i].esi, g_wf_calls[i].n.load());
+            std::fflush(stderr);
+        }
+    }).detach();
+}
+#else
+void WatchFnStart() {}
+#endif
+
 } // namespace
 
 void Start(Frontend::WindowSDL* window, const std::string& title_id, const std::string& title) {
@@ -597,6 +722,7 @@ void Start(Frontend::WindowSDL* window, const std::string& title_id, const std::
     g_title = title;
     StartServer();
     InputScriptStart();
+    WatchFnStart();
     if (g_hle_on) LOG_INFO(Debug, "[re-api] HLE call recording on ({} functions bound so far)", g_hle_slots.size());
 }
 
