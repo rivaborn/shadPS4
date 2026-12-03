@@ -25,6 +25,8 @@ namespace Core::ReApi {
 void Start(Frontend::WindowSDL* window, const std::string& title_id, const std::string& title);
 // Presenter::Present, once per presented frame.
 void OnPresent();
+// scePadRead: the game's pad buffer (the first one), for SHADPS4_RE_WATCH_MEM's pad-relative addresses.
+void NotePadBuffer(u64 addr);
 // Linker::Resolve, for a game import bound to a system-library (HLE) function: returns the address to bind (a counting
 // thunk with SHADPS4_RE_HLE=1, else `target`).
 u64 WrapHle(u64 target, const std::string& library, const std::string& nid_name, const std::string& name);

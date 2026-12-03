@@ -21,6 +21,10 @@
 // execute breakpoint (debug registers, every thread, re-armed every 2 s) on those game functions; each new (call site,
 // esi) pair at entry is logged as "[watch-fn] eboot+<fn> called from eboot+<site> with esi <n> (rdi <x>)" and the
 // counts every 10 s: psrecomp's LARECOMP_WATCH_FN, for comparing who asks a game function what (PS4-45).
+// SHADPS4_RE_WATCH_MEM=<addr>[:<len 1|2|4|8>][:w|rw][,...] (the free slots of the 4): data watchpoints, psrecomp's
+// LARECOMP_WATCH_MEM: the first access from each place (the game's own instruction: its code runs natively here) with
+// [rsp] (the caller, in a leaf function), and every change of the value (first 400). An address may be relative to
+// the game's pad buffer (the first scePadRead's): pad+<off>, *pad<+-off>[+<off2>] (the pointer stored there).
 
 #include "core/re_api/re_api.h"
 
@@ -595,53 +599,113 @@ void StartServer() {}
 #endif
 
 #ifdef _WIN32
-// ---- execute watchpoints (SHADPS4_RE_WATCH_FN)
+// ---- execute and data watchpoints (SHADPS4_RE_WATCH_FN, SHADPS4_RE_WATCH_MEM)
+u64 g_eboot_base, g_eboot_end;
 struct WatchFn {
     u64 addr, off;
+    int data, len, rw, rel; // (data: a data watch; rel 1: pad + off, 2: *(pad + off) + off2)
+    s64 doff, doff2;
+    u64 last;
 };
 WatchFn g_wf[4];
 int g_nwf;
-u64 g_eboot_base, g_eboot_end;
+std::atomic<u64> g_pad_buffer;
+std::atomic<long> g_wm_changes;
+struct WmPlace {
+    u64 pc, ret;
+    int slot;
+};
+WmPlace g_wm_places[512];
+int g_wm_nplaces;
 struct WfCall {
-    u64 fn, site, esi;
+    u64 fn, site, esi, rdi;
     std::atomic<long> n;
 };
 WfCall g_wf_calls[1024];
 std::atomic<int> g_wf_ncalls;
 SRWLOCK g_wf_lock = SRWLOCK_INIT;
 
+u64 WmRead(const WatchFn& w) {
+    u64 v = 0;
+    std::memcpy(&v, reinterpret_cast<const void*>(w.addr), w.len);
+    return v;
+}
+
+std::string Where(u64 pc) {
+    char b[64];
+    if (pc >= g_eboot_base && pc < g_eboot_end)
+        std::snprintf(b, sizeof b, "eboot+%llx", (unsigned long long)(pc - g_eboot_base));
+    else
+        std::snprintf(b, sizeof b, "%llx", (unsigned long long)pc);
+    return b;
+}
+
 LONG WINAPI WatchFnHandler(EXCEPTION_POINTERS* ep) {
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
     CONTEXT* cx = ep->ContextRecord;
     const DWORD64 dr6 = cx->Dr6;
     if (!(dr6 & 0xF)) return EXCEPTION_CONTINUE_SEARCH;
+    static thread_local int inside;
+    if (inside) { // (the handler's own reads of a watched value)
+        cx->Dr6 = 0;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    inside = 1;
     for (int k = 0; k < g_nwf; k++) {
         if (!(dr6 & (1u << k))) continue;
+        WatchFn& w = g_wf[k];
+        if (w.data) {
+            const u64 pc = cx->Rip, ret = *reinterpret_cast<const u64*>(cx->Rsp), now = WmRead(w);
+            if (now != w.last && ++g_wm_changes <= 400) {
+                std::fprintf(stderr, "[watch] %d %llx: %llx -> %llx by %s\n", k, (unsigned long long)w.addr,
+                             (unsigned long long)w.last, (unsigned long long)now, Where(pc).c_str());
+                std::fflush(stderr);
+            }
+            w.last = now;
+            bool fresh = true;
+            AcquireSRWLockExclusive(&g_wf_lock);
+            for (int i = 0; i < g_wm_nplaces; i++)
+                if (g_wm_places[i].pc == pc && g_wm_places[i].ret == ret && g_wm_places[i].slot == k) fresh = false;
+            if (fresh && g_wm_nplaces < 512) g_wm_places[g_wm_nplaces++] = {pc, ret, k};
+            else fresh = false;
+            ReleaseSRWLockExclusive(&g_wf_lock);
+            if (fresh) {
+                std::fprintf(stderr, "[watch] %d %llx %s by %s (thread %lu, [rsp] %s), value now 0x%llx\n", k,
+                             (unsigned long long)w.addr, w.rw ? "rw" : "w", Where(pc).c_str(), GetCurrentThreadId(),
+                             Where(ret).c_str(), (unsigned long long)now);
+                std::fflush(stderr);
+            }
+            continue;
+        }
         const u64 ret = *reinterpret_cast<const u64*>(cx->Rsp);
         const u64 site = ret >= g_eboot_base && ret < g_eboot_end ? ret - g_eboot_base : ret;
-        const u64 esi = static_cast<u32>(cx->Rsi);
+        const u64 esi = static_cast<u32>(cx->Rsi), rdi = cx->Rdi;
         const int n = g_wf_ncalls.load();
         int i = 0;
         for (; i < n; i++)
-            if (g_wf_calls[i].fn == g_wf[k].off && g_wf_calls[i].site == site && g_wf_calls[i].esi == esi) break;
+            if (g_wf_calls[i].fn == w.off && g_wf_calls[i].site == site && g_wf_calls[i].esi == esi &&
+                g_wf_calls[i].rdi == rdi)
+                break;
         if (i < n) g_wf_calls[i].n++;
         else {
             AcquireSRWLockExclusive(&g_wf_lock);
             const int m = g_wf_ncalls.load();
             if (m < 1024) {
-                g_wf_calls[m].fn = g_wf[k].off, g_wf_calls[m].site = site, g_wf_calls[m].esi = esi;
+                g_wf_calls[m].fn = w.off, g_wf_calls[m].site = site, g_wf_calls[m].esi = esi;
+                g_wf_calls[m].rdi = rdi;
                 g_wf_calls[m].n = 1;
                 g_wf_ncalls.store(m + 1);
-                std::fprintf(stderr, "[watch-fn] eboot+%llx called from %s%llx with esi %llu (rdi %llx)\n",
-                             (unsigned long long)g_wf[k].off, site == ret ? "" : "eboot+", (unsigned long long)site,
-                             (unsigned long long)esi, (unsigned long long)cx->Rdi);
+                std::fprintf(stderr, "[watch-fn] eboot+%llx called from %s with esi %llu (rdi %llx)\n",
+                             (unsigned long long)w.off, Where(ret).c_str(), (unsigned long long)esi,
+                             (unsigned long long)rdi);
                 std::fflush(stderr);
             }
             ReleaseSRWLockExclusive(&g_wf_lock);
         }
+        cx->EFlags |= 0x10000; // (RF: run the instruction without trapping again)
     }
+    inside = 0;
     cx->Dr6 = 0;
-    cx->EFlags |= 0x10000; // (RF: run the instruction without trapping again)
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
@@ -662,9 +726,16 @@ void WatchFnArmAll() {
             if (GetThreadContext(th, &cx)) {
                 DWORD64* dr[4] = {&cx.Dr0, &cx.Dr1, &cx.Dr2, &cx.Dr3};
                 for (int k = 0; k < g_nwf; k++) {
-                    *dr[k] = g_wf[k].addr;
                     cx.Dr7 &= ~((3ull << (2 * k)) | (0xFull << (16 + 4 * k)));
-                    cx.Dr7 |= 1ull << (2 * k); // (execute, length 1: both fields 00)
+                    if (!g_wf[k].addr) continue;
+                    *dr[k] = g_wf[k].addr;
+                    if (g_wf[k].data) {
+                        const unsigned len = g_wf[k].len == 1 ? 0 : g_wf[k].len == 2 ? 1 : g_wf[k].len == 8 ? 2 : 3;
+                        const unsigned rw = g_wf[k].rw ? 3 : 1;
+                        cx.Dr7 |= (1ull << (2 * k)) | ((DWORD64)rw << (16 + 4 * k)) | ((DWORD64)len << (18 + 4 * k));
+                    } else {
+                        cx.Dr7 |= 1ull << (2 * k); // (execute, length 1: both fields 00)
+                    }
                 }
                 SetThreadContext(th, &cx);
             }
@@ -677,24 +748,68 @@ void WatchFnArmAll() {
 
 void WatchFnStart() {
     const char* e = std::getenv("SHADPS4_RE_WATCH_FN");
-    if (!e || !*e) return;
-    std::thread([list = std::string(e)] {
+    const char* m = std::getenv("SHADPS4_RE_WATCH_MEM");
+    if ((!e || !*e) && (!m || !*m)) return;
+    std::thread([fns = std::string(e ? e : ""), mems = std::string(m ? m : "")] {
         const double from = EnvSeconds("SHADPS4_RE_WATCH_FROM", 0);
         if (from > 0) std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<long long>(from * 1000)));
-        auto* m = Common::Singleton<Core::Linker>::Instance()->GetModule(0);
-        if (!m) return;
-        g_eboot_base = m->GetBaseAddress(), g_eboot_end = g_eboot_base + m->aligned_base_size;
-        const char* f = list.c_str();
-        while (*f && g_nwf < 4) {
+        auto* mod = Common::Singleton<Core::Linker>::Instance()->GetModule(0);
+        if (!mod) return;
+        g_eboot_base = mod->GetBaseAddress(), g_eboot_end = g_eboot_base + mod->aligned_base_size;
+        for (const char* f = fns.c_str(); *f && g_nwf < 4;) {
             char* end;
             const u64 off = std::strtoull(f, &end, 16);
             if (end == f) break;
-            g_wf[g_nwf++] = {g_eboot_base + off, off};
+            g_wf[g_nwf] = {};
+            g_wf[g_nwf].addr = g_eboot_base + off, g_wf[g_nwf].off = off;
+            g_nwf++;
             f = *end == ',' ? end + 1 : end;
+        }
+        for (const char* f = mems.c_str(); *f && g_nwf < 4;) {
+            char* end;
+            WatchFn w{};
+            w.data = 1, w.len = 4, w.rw = 1;
+            const int deref = *f == '*';
+            if (!std::strncmp(f + deref, "pad", 3)) {
+                w.rel = deref ? 2 : 1;
+                f += deref + 3;
+                w.doff = std::strtoll(f, &end, 16), f = end;
+                if (deref && *f == '+') w.doff2 = std::strtoll(f + 1, &end, 16), f = end;
+            } else {
+                w.addr = std::strtoull(f, &end, 16);
+                if (end == f) break;
+                f = end;
+            }
+            if (*f == ':' && f[1] >= '0' && f[1] <= '9') w.len = static_cast<int>(std::strtol(f + 1, &end, 10)), f = end;
+            if (*f == ':') {
+                w.rw = !(f[1] == 'w' && f[2] != 'r');
+                f++;
+                while (*f && *f != ',') f++;
+            }
+            if (w.len != 1 && w.len != 2 && w.len != 4 && w.len != 8) w.len = 4;
+            if (w.rel) {
+                const u64 pad = g_pad_buffer.load();
+                if (!pad) {
+                    std::fprintf(stderr, "[watch] %d: the game has not read the pad yet: off\n", g_nwf);
+                    w.addr = 0;
+                } else {
+                    u64 a = pad + static_cast<u64>(w.doff);
+                    if (w.rel == 2) a = *reinterpret_cast<const u64*>(a) + static_cast<u64>(w.doff2);
+                    w.addr = a;
+                }
+            }
+            w.addr &= ~static_cast<u64>(w.len - 1);
+            if (w.addr) {
+                w.last = WmRead(w);
+                std::fprintf(stderr, "[watch] %d resolved to %llx (value 0x%llx)\n", g_nwf, (unsigned long long)w.addr,
+                             (unsigned long long)w.last);
+            }
+            g_wf[g_nwf++] = w;
+            if (*f == ',') f++;
         }
         AddVectoredExceptionHandler(1, WatchFnHandler);
         WatchFnArmAll();
-        std::fprintf(stderr, "[watch-fn] armed %d execute watchpoint(s), eboot at %llx\n", g_nwf,
+        std::fprintf(stderr, "[watch-fn] armed %d watchpoint(s), eboot at %llx\n", g_nwf,
                      (unsigned long long)g_eboot_base);
         std::fflush(stderr);
         for (unsigned tick = 1;; tick++) {
@@ -703,9 +818,10 @@ void WatchFnStart() {
             if (tick % 5) continue;
             const int n = g_wf_ncalls.load();
             for (int i = 0; i < n; i++)
-                std::fprintf(stderr, "[watch-fn] eboot+%llx from %llx esi %llu: %ld calls\n",
+                std::fprintf(stderr, "[watch-fn] eboot+%llx from %llx esi %llu rdi %llx: %ld calls\n",
                              (unsigned long long)g_wf_calls[i].fn, (unsigned long long)g_wf_calls[i].site,
-                             (unsigned long long)g_wf_calls[i].esi, g_wf_calls[i].n.load());
+                             (unsigned long long)g_wf_calls[i].esi, (unsigned long long)g_wf_calls[i].rdi,
+                             g_wf_calls[i].n.load());
             std::fflush(stderr);
         }
     }).detach();
@@ -715,6 +831,13 @@ void WatchFnStart() {}
 #endif
 
 } // namespace
+
+void NotePadBuffer(u64 addr) {
+#ifdef _WIN32
+    u64 none = 0;
+    g_pad_buffer.compare_exchange_strong(none, addr);
+#endif
+}
 
 void Start(Frontend::WindowSDL* window, const std::string& title_id, const std::string& title) {
     g_window = window;

@@ -7,6 +7,7 @@
 #include "core/emulator_settings.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/pad/pad_errors.h"
+#include "core/re_api/re_api.h"
 #include "core/user_settings.h"
 #include "imgui/renderer/imgui_core.h"
 #include "input/controller.h"
@@ -441,6 +442,7 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     auto& controller = *it->second;
     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
     const int ret_num = controller.ReadStates(states.data(), num);
+    Core::ReApi::NotePadBuffer(reinterpret_cast<u64>(pData)); // (re-api fork: SHADPS4_RE_WATCH_MEM)
     return ProcessStates(pData, states.data(), ret_num);
 }
 
