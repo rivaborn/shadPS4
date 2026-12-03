@@ -678,8 +678,27 @@ LONG WINAPI WatchFnHandler(EXCEPTION_POINTERS* ep) {
             continue;
         }
         const u64 ret = *reinterpret_cast<const u64*>(cx->Rsp);
-        const u64 site = ret >= g_eboot_base && ret < g_eboot_end ? ret - g_eboot_base : ret;
+        u64 site = ret >= g_eboot_base && ret < g_eboot_end ? ret - g_eboot_base : ret;
+        // SHADPS4_RE_WATCH_FN_ARG2=<off1>,<off2>: the dword at [[rdx+off1]+off2] replaces the call site in the key
+        // (a script argument: Havok Script's frame base is at [L+0x50], slot 2's value at +0x18; PS4-45)
+        static const char* a2 = std::getenv("SHADPS4_RE_WATCH_FN_ARG2");
+        if (a2 && *a2) {
+            char* e2;
+            const s64 o1 = std::strtoll(a2, &e2, 16), o2 = *e2 == ',' ? std::strtoll(e2 + 1, nullptr, 16) : 0;
+            const u64 p = *reinterpret_cast<const u64*>(cx->Rdx + o1);
+            site = p ? *reinterpret_cast<const u32*>(p + o2) : 0xdead00000000ull;
+        }
         const u64 esi = static_cast<u32>(cx->Rsi), rdi = cx->Rdi;
+        // SHADPS4_RE_WATCH_FN_SEQ=<n>: the first n calls in order, one line each (psrecomp's LARECOMP_WATCH_FN_SEQ)
+        static std::atomic<long> seq_left{[] {
+            const char* q = std::getenv("SHADPS4_RE_WATCH_FN_SEQ");
+            return q && *q ? std::atol(q) : 0L;
+        }()};
+        if (seq_left.load() > 0 && seq_left.fetch_sub(1) > 0) {
+            std::fprintf(stderr, "[watch-seq] eboot+%llx %llx %llx %llx %lu\n", (unsigned long long)w.off,
+                         (unsigned long long)site, (unsigned long long)esi, (unsigned long long)rdi,
+                         (unsigned long)GetCurrentThreadId());
+        }
         const int n = g_wf_ncalls.load();
         int i = 0;
         for (; i < n; i++)
